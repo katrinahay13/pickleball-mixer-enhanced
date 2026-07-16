@@ -434,7 +434,7 @@
 
     <script>
 (function () {
-  const STORAGE_KEY = "pickleball_mixer_hardcoded_v1";
+  const STORAGE_KEY = "pickleball_mixer_progressive_v2";
 
   const MODE_OPTIONS = {
     2: [8, 9],
@@ -611,10 +611,16 @@
     els.summaryMatches.textContent = String(currentMatchCount());
     els.scheduleTitle.textContent = `Schedule (${state.courts} Courts × ${rounds} Rounds)`;
 
-    if (players % 2 === 1) {
-      els.modeNote.textContent = "Hard-coded exact schedule: each player partners every other player once, opposes every other player exactly twice, and sits exactly once.";
+    if (state.courts === 2) {
+      if (players % 2 === 1) {
+        els.modeNote.textContent = "Hard-coded exact schedule: each player partners every other player once, opposes every other player exactly twice, and sits exactly once.";
+      } else {
+        els.modeNote.textContent = "Hard-coded exact schedule: each player partners every other player once and opposes every other player exactly twice.";
+      }
+    } else if (players % 2 === 1) {
+      els.modeNote.textContent = "Balanced randomized schedule: each player partners every other player once, sits exactly once, and the first 7 rounds prioritize broad court-sharing.";
     } else {
-      els.modeNote.textContent = "Hard-coded exact schedule: each player partners every other player once and opposes every other player exactly twice.";
+      els.modeNote.textContent = "Balanced randomized schedule: each player partners every other player once, and the first 7 rounds prioritize sharing a court twice with as many players as possible.";
     }
   }
 
@@ -778,7 +784,189 @@
     return { bye, matches };
   }
 
+  function canonicalPartnerRounds(playerCount) {
+    const odd = playerCount % 2 === 1;
+    const dummy = odd ? playerCount : null;
+    const size = odd ? playerCount + 1 : playerCount;
+    let ring = Array.from({ length: size }, (_, i) => i);
+    const rounds = [];
+    for (let r = 0; r < size - 1; r += 1) {
+      const teams = [];
+      let bye = null;
+      for (let i = 0; i < size / 2; i += 1) {
+        const a = ring[i], b = ring[size - 1 - i];
+        if (a === dummy) bye = b;
+        else if (b === dummy) bye = a;
+        else teams.push([a, b]);
+      }
+      rounds.push({ teams, bye });
+      ring = [ring[0], ring[size - 1], ...ring.slice(1, size - 1)];
+    }
+    return rounds;
+  }
+
+  function pairKey(a, b) { return a < b ? `${a}-${b}` : `${b}-${a}`; }
+
+  function allTeamPairings(n) {
+    const out = [];
+    function rec(left, pairs) {
+      if (!left.length) { out.push(pairs); return; }
+      const a = left[0];
+      for (let i = 1; i < left.length; i += 1) {
+        rec(left.slice(1, i).concat(left.slice(i + 1)), pairs.concat([ [a, left[i]] ]));
+      }
+    }
+    rec(Array.from({ length: n }, (_, i) => i), []);
+    return out;
+  }
+  const SIX_TEAM_PAIRINGS = allTeamPairings(6);
+  const COURT_PERMS = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+
+  function countEarlyMix(schedule, playerCount, throughRound) {
+    const counts = new Map();
+    schedule.filter(m => m.round <= throughRound).forEach(m => {
+      const p = m.teamA.concat(m.teamB);
+      for (let i = 0; i < 4; i += 1) for (let j = i + 1; j < 4; j += 1) {
+        const k = pairKey(p[i], p[j]); counts.set(k, (counts.get(k) || 0) + 1);
+      }
+    });
+    let missing = 0, once = 0, twicePlus = 0, excess = 0;
+    for (let a = 0; a < playerCount; a += 1) for (let b = a + 1; b < playerCount; b += 1) {
+      const c = counts.get(pairKey(a,b)) || 0;
+      if (c === 0) missing += 1; else if (c === 1) once += 1; else twicePlus += 1;
+      if (c > 2) excess += c - 2;
+    }
+    return { missing, once, twicePlus, excess };
+  }
+
+  function assignCourtsAndSides(roundMatches, playerCount) {
+    let best = null;
+    const attempts = 6000;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const schedule = [];
+      let id = 1;
+      roundMatches.forEach((round, r) => {
+        const perm = shuffle([0,1,2]);
+        for (let c = 0; c < 3; c += 1) {
+          let [teamA, teamB] = round.matches[perm[c]].map(x => x.slice());
+          if (Math.random() < 0.5) [teamA, teamB] = [teamB, teamA];
+          schedule.push({ id:`m${id++}`, round:r+1, court:c+1, teamA, teamB });
+        }
+      });
+      const streaks = streakViolations(schedule, playerCount);
+      const courtTotals = Array.from({length:playerCount},()=>[0,0,0]);
+      const sideTotals = Array.from({length:playerCount},()=>[0,0]);
+      schedule.forEach(m=>{
+        m.teamA.forEach(p=>{courtTotals[p][m.court-1]++;sideTotals[p][0]++;});
+        m.teamB.forEach(p=>{courtTotals[p][m.court-1]++;sideTotals[p][1]++;});
+      });
+      let imbalance=0;
+      courtTotals.forEach(v=>imbalance+=Math.max(...v)-Math.min(...v));
+      sideTotals.forEach(v=>imbalance+=Math.abs(v[0]-v[1]));
+      const score=streaks*100000+imbalance;
+      if(!best||score<best.score) best={schedule,score,streaks};
+      if(streaks===0&&imbalance<=playerCount*2) break;
+    }
+    return best ? best.schedule : null;
+  }
+
+  function streakViolations(schedule, playerCount) {
+    const maxRound = schedule.reduce((m, x) => Math.max(m, x.round), 0);
+    const rows = Array.from({ length: playerCount }, () => Array(maxRound).fill(null));
+    schedule.forEach(m => {
+      m.teamA.forEach(p => rows[p][m.round - 1] = `${m.court}-A`);
+      m.teamB.forEach(p => rows[p][m.round - 1] = `${m.court}-B`);
+    });
+    let bad = 0;
+    rows.forEach(hist => {
+      let lastSlot = null, run = 0;
+      for (let r = 0; r < hist.length; r += 1) {
+        const slot = hist[r];
+        if (!slot) { lastSlot = null; run = 0; continue; }
+        if (slot === lastSlot) run += 1; else { lastSlot = slot; run = 1; }
+        if (run >= 3) bad += 1;
+      }
+    });
+    return bad;
+  }
+
+  const OPTIMIZED_THREE_COURT_TEMPLATES = {
+    12: [
+      "A+C:G+J | D+B:H+I | E+L:F+K",
+      "A+D:H+K | E+C:I+J | F+B:G+L",
+      "A+F:J+B | G+E:H+D | I+C:K+L",
+      "A+B:C+L | D+K:E+J | F+I:G+H",
+      "A+K:B+I | L+J:D+G | C+H:E+F",
+      "A+I:J+H | K+G:B+E | L+F:C+D",
+      "A+L:E+H | B+K:C+J | D+I:F+G",
+      "A+H:J+F | I+G:K+E | L+D:B+C",
+      "A+J:D+E | K+I:C+F | L+H:B+G",
+      "A+G:K+C | H+F:J+D | I+E:L+B",
+      "A+E:F+D | G+C:H+B | I+L:J+K"
+    ],
+    13: [
+      "bye:D | A+I:L+F | J+H:K+G | M+E:B+C",
+      "bye:H | A+K:D+E | L+J:C+F | M+I:B+G",
+      "bye:E | A+C:G+L | D+B:I+J | F+M:H+K",
+      "bye:F | A+J:M+G | K+I:C+D | L+H:B+E",
+      "bye:J | A+L:M+K | B+I:C+H | D+G:E+F",
+      "bye:C | A+B:F+K | D+M:H+I | E+L:G+J",
+      "bye:M | A+G:H+F | I+E:K+C | J+D:L+B",
+      "bye:B | A+H:L+D | I+G:K+E | J+F:M+C",
+      "bye:L | A+M:D+I | B+K:F+G | C+J:E+H",
+      "bye:K | A+F:J+B | G+E:H+D | I+C:L+M",
+      "bye:G | A+D:E+C | F+B:I+L | H+M:J+K",
+      "bye:I | A+E:J+M | F+D:K+L | G+C:H+B",
+      "bye:A | B+M:D+K | C+L:G+H | E+J:F+I"
+    ]
+  };
+
+  function buildProgressiveThreeCourtSchedule(playerCount, randomizeNames) {
+    const base = Array.from({ length: playerCount }, (_, i) => i);
+    const mapping = randomizeNames ? shuffle(base) : base.slice();
+    const template = OPTIMIZED_THREE_COURT_TEMPLATES[playerCount];
+    const built = [];
+
+    template.forEach(line => {
+      const parsed = parseTemplateLine(line, mapping);
+      built.push({
+        bye: parsed.bye,
+        matches: parsed.matches.map(m => [m.teamA.slice(), m.teamB.slice()])
+      });
+    });
+
+    // Preserve the optimized first seven rounds, but vary the later rounds each generation.
+    const firstSeven = built.slice(0, 7);
+    const later = shuffle(built.slice(7));
+    const ordered = firstSeven.concat(later);
+    const schedule = assignCourtsAndSides(ordered, playerCount);
+    if (!schedule) throw new Error("Could not assign balanced courts and sides. Please generate again.");
+
+    const byes = {};
+    ordered.forEach((x, i) => { if (x.bye != null) byes[i + 1] = x.bye; });
+    const mix = countEarlyMix(schedule, playerCount, 7);
+    const streaks = streakViolations(schedule, playerCount);
+
+    return {
+      schedule,
+      byes,
+      metrics: {
+        earlyMissing: mix.missing,
+        earlyOnce: mix.once,
+        earlyTwiceOrMore: mix.twicePlus,
+        earlyExcess: mix.excess,
+        streakViolations: streaks
+      }
+    };
+  }
+
   function buildHardcodedSchedule(playerCount, courts, randomizeNames) {
+    // The 3-court modes use the new progressively optimized schedules.
+    if (courts === 3 && (playerCount === 12 || playerCount === 13)) {
+      return buildProgressiveThreeCourtSchedule(playerCount, randomizeNames);
+    }
+
+    // IMPORTANT: Keep the original 2-court generation path exactly as it was.
     const styles = TEMPLATE_STYLES[playerCount];
     const styleIndex = state.scheduleStyle % 2;
     const template = styles[styleIndex];
@@ -834,7 +1022,13 @@
     renderSchedule();
     renderRankings();
 
-    setStatus(`Exact hard-coded schedule generated (Style ${state.scheduleStyle + 1} of 2).`, "ok");
+    if (result.metrics) {
+      const m = result.metrics;
+      const coverage = m.earlyMissing === 0 ? "everyone shares a court with everyone by Round 7" : `${m.earlyMissing} pair(s) are still unshared by Round 7`;
+      setStatus(`Balanced randomized schedule generated: ${coverage}; no player is intentionally kept on the same court or side for 3 games.`, m.streakViolations === 0 ? "ok" : "");
+    } else {
+      setStatus("Exact schedule generated.", "ok");
+    }
   }
 
   function createScoreSelect(matchId, side, value) {
